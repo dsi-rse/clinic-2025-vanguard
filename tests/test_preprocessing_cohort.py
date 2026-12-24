@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from preprocessing import merge
 from preprocessing.cases import CaseRecord
 from preprocessing.merge import LABEL_CONFIRMED_BOTH, LABEL_HR_ONLY, merge_skeletons
 from preprocessing.model import model_subject_id
@@ -217,3 +218,32 @@ def test_confirmed_both_labels_hr_voxels_near_ufast_mask(
     assert labels_far[0, 0, 0] == LABEL_HR_ONLY
     assert provenance_far["label_voxel_counts"]["hr_only"] == 1
     assert provenance_far["label_voxel_counts"]["confirmed_both"] == 1
+
+
+def test_kinetics_requires_component_mean_and_any_voxel_near_trusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One touching voxel qualifies a whole component at the mean SNR threshold."""
+    trusted = np.zeros((3, 3, 10), dtype=bool)
+    trusted[1, 1, 3] = True
+    candidates = np.zeros_like(trusted)
+    candidates[1, 1, [2, 4, 5, 9]] = True
+    snr = np.zeros_like(trusted, dtype=float)
+    snr[1, 1, [2, 4, 5, 9]] = [1, 0, 4, 5]
+    monkeypatch.setattr(merge, "compute_ufast_peak_snr", lambda *_: snr)
+
+    accepted, stats = merge.kinetics_adjacency_candidates(
+        tmp_path,
+        "sample",
+        candidate_mask=candidates,
+        already_added_mask=np.zeros_like(trusted),
+        trusted_mask=trusted,
+        min_peak_snr=2.0,
+        adjacency_radius_voxels=1,
+    )
+    assert np.argwhere(accepted).tolist() == [[1, 1, 4], [1, 1, 5]]
+    assert stats == {
+        "n_components_considered": 3,
+        "n_components_accepted": 1,
+        "voxels_added": 2,
+    }

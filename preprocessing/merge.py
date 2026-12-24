@@ -90,10 +90,6 @@ def classify_overlap(
 ) -> dict[str, np.ndarray]:
     """Split UFAST-direct voxels into "confirmed by HR proximity" vs "UFAST-only".
 
-    Asymmetric by design: HR is dilated and tested against UFAST, not the
-    other way around, since HR is the authoritative source -- every HR voxel
-    is kept regardless of what UFAST does, so it never needs a "confirmed"
-    label of its own.
     Asymmetric by design for the *merge geometry*: HR is dilated and tested
     against UFAST, not the other way around, since HR is the authoritative
     source -- every HR voxel is kept regardless of what UFAST does, so a
@@ -127,12 +123,12 @@ def filter_vessel_like_components(
     structure = ndi.generate_binary_structure(3, 3)
     labeled, n_components = ndi.label(mask, structure=structure)
     sizes = np.bincount(labeled.ravel())
-    keep_ids = np.flatnonzero(sizes >= min_voxels)
-    keep_ids = keep_ids[keep_ids != 0]
-    kept = np.isin(labeled, keep_ids)
+    keep = sizes >= min_voxels
+    keep[0] = False  # Label zero is background.
+    kept = keep[labeled]
     stats = {
         "n_components_total": int(n_components),
-        "n_components_kept": int(len(keep_ids)),
+        "n_components_kept": int(np.count_nonzero(keep)),
         "voxels_dropped_as_noise": int(mask.sum() - kept.sum()),
     }
     return kept, stats
@@ -197,40 +193,24 @@ def kinetics_adjacency_candidates(
 
     structure = ndi.generate_binary_structure(3, 3)
     labeled, n_components = ndi.label(remaining_candidate, structure=structure)
-    if n_components == 0:
-        return (
-            np.zeros_like(candidate_mask),
-            {
-                "n_components_considered": 0,
-                "n_components_accepted": 0,
-                "voxels_added": 0,
-            },
-        )
-
     peak_snr_zyx = compute_ufast_peak_snr(preprocessing_root, exam_id)
     sizes = np.bincount(labeled.ravel())[1 : n_components + 1]
     snr_sums = ndi.sum(peak_snr_zyx, labeled, index=np.arange(1, n_components + 1))
     comp_mean_snr = snr_sums / np.maximum(sizes, 1)
-    snr_pass_ids = set((np.flatnonzero(comp_mean_snr >= min_peak_snr) + 1).tolist())
 
     trusted_dilated = ndi.binary_dilation(
         trusted_mask, structure=structure, iterations=adjacency_radius_voxels
     )
-    adjacent_ids = {
-        component_id
-        for component_id in range(1, n_components + 1)
-        if np.any((labeled == component_id) & trusted_dilated)
-    }
-
-    accepted_ids = snr_pass_ids & adjacent_ids
-    accepted_mask = (
-        np.isin(labeled, list(accepted_ids))
-        if accepted_ids
-        else np.zeros_like(candidate_mask)
-    )
+    # A single touching voxel qualifies the entire component for the SNR check.
+    accepted = np.zeros(n_components + 1, dtype=bool)
+    accepted[labeled[trusted_dilated]] = True
+    accepted[0] = False
+    accepted[1:] &= comp_mean_snr >= min_peak_snr
+    n_accepted = int(np.count_nonzero(accepted))
+    accepted_mask = accepted[labeled] if n_accepted else np.zeros_like(candidate_mask)
     stats = {
         "n_components_considered": int(n_components),
-        "n_components_accepted": int(len(accepted_ids)),
+        "n_components_accepted": n_accepted,
         "voxels_added": int(accepted_mask.sum()),
     }
     return accepted_mask, stats
@@ -312,7 +292,6 @@ def merge_skeletons(
     merged_skeleton = hr_skeleton | cleaned_candidate | kinetics_added_mask
     merged_support = hr_support | ufast_support | merged_skeleton
 
-    confirmed_final = merged_skeleton & overlap["confirmed_ufast_mask"]
     # Provenance only: proximity-confirmed UFAST voxels are left out of the
     # merged mask in favor of the authoritative HR coordinates, so intersecting
     # merged_skeleton with confirmed_ufast_mask would count mostly exact
