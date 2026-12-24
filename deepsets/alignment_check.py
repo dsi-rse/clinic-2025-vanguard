@@ -3,7 +3,7 @@ r"""Overlay skeleton + tumor on a DCE-like slice for spatial alignment QA (issue
 
 Run from the repo root with the same environment as the rest of Vanguard
 (`micromamba activate vanguard` on the cluster). Requires: numpy, scipy,
-matplotlib, PyYAML, SimpleITK.
+matplotlib, networkx, PyYAML, SimpleITK.
 
 Example::
 
@@ -23,7 +23,6 @@ Vessel segmentation phases (same grid lineage as tc4d)::
 from __future__ import annotations
 
 import argparse
-import logging
 import math
 import os
 import re
@@ -34,9 +33,10 @@ from typing import Any
 import matplotlib.pyplot as plt
 import numpy as np
 import SimpleITK as sitk
-from scipy import ndimage
 
+from deepsets import geometry
 from deepsets.volume_align import align_zyx_volume_to_shape
+from features.tumor_size import resolve_tumor_mask_path
 from load_cohort import load_config
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -48,110 +48,6 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 CONTOUR_LEVEL = 0.5
 
-NDIM_3D = 3
-
-
-def resolve_tumor_mask_path(
-    *,
-    case_id: str,
-    dataset_name: str,
-    tumor_mask_root: Path,
-    tumor_mask_pattern: str,
-) -> Path | None:
-    """Resolve tumor-mask path using common filename/layout fallbacks (mirrors ``features.tumor_size``)."""
-    patterns = [
-        tumor_mask_pattern,
-        "{case_id}.nii.gz",
-        "{case_id}.nii",
-        "{case_id}.nrrd",
-        "{case_id}.npy",
-    ]
-    roots = [tumor_mask_root, tumor_mask_root / dataset_name]
-    seen: set[Path] = set()
-
-    for pattern in patterns:
-        for root in roots:
-            try:
-                filename = pattern.format(case_id=case_id, dataset=dataset_name)
-            except Exception:  # noqa: BLE001
-                logging.debug(
-                    "Skipping invalid tumor mask pattern %r for case %s",
-                    pattern,
-                    case_id,
-                )
-                continue
-            candidate = root / filename
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            if candidate.exists():
-                return candidate
-
-    return None
-
-
-def load_tumor_mask_zyx(
-    tumor_mask_path: Path,
-    *,
-    expected_shape_zyx: tuple[int, int, int],
-    threshold: float,
-) -> np.ndarray:
-    """Load tumor segmentation as a 3D bool mask aligned to zyx (mirrors ``features.tumor_size``)."""
-    path_lower = str(tumor_mask_path).lower()
-
-    if path_lower.endswith(".npy"):
-        arr = np.load(tumor_mask_path)
-        if arr.ndim < NDIM_3D:
-            raise ValueError(
-                f"Unsupported tumor npy ndim={arr.ndim}: {tumor_mask_path}"
-            )
-        if arr.ndim > NDIM_3D:
-            lead_axes = tuple(range(arr.ndim - NDIM_3D))
-            arr = np.any(arr > threshold, axis=lead_axes).astype(np.uint8)
-    else:
-        if not (
-            path_lower.endswith(".nii")
-            or path_lower.endswith(".nii.gz")
-            or path_lower.endswith(".nrrd")
-        ):
-            raise ValueError(f"Unsupported tumor mask format: {tumor_mask_path}")
-        arr = sitk.GetArrayFromImage(sitk.ReadImage(str(tumor_mask_path)))
-
-    candidates = [
-        np.asarray(arr),
-        np.transpose(np.asarray(arr), (1, 2, 0)),
-        np.transpose(np.asarray(arr), (2, 1, 0)),
-    ]
-    selected = next(
-        (c for c in candidates if tuple(int(v) for v in c.shape) == expected_shape_zyx),
-        None,
-    )
-    if selected is None:
-        raise ValueError(
-            "Tumor mask shape mismatch: "
-            f"expected {expected_shape_zyx}, got {np.asarray(arr).shape} "
-            f"for {tumor_mask_path}"
-        )
-
-    mask = np.asarray(selected > threshold, dtype=bool)
-    if not np.any(mask):
-        raise ValueError(f"Tumor mask is empty after thresholding: {tumor_mask_path}")
-    return mask
-
-
-OFFSETS_3D = np.array(
-    [
-        (dz, dy, dx)
-        for dz in (-1, 0, 1)
-        for dy in (-1, 0, 1)
-        for dx in (-1, 0, 1)
-        if not (dz == 0 and dy == 0 and dx == 0)
-    ],
-    dtype=np.int64,
-)
-ENDPOINT_DEGREE = 1
-CHAIN_DEGREE = 2
-
 
 def _load_sitk_volume_zyx(
     path: Path, expected_shape_zyx: tuple[int, int, int]
@@ -159,107 +55,6 @@ def _load_sitk_volume_zyx(
     image = sitk.ReadImage(str(path))
     arr = sitk.GetArrayFromImage(image)
     return align_zyx_volume_to_shape(arr, expected_shape_zyx)
-
-
-def _load_mask_with_spacing(
-    tumor_mask_path: Path,
-    *,
-    expected_shape_zyx: tuple[int, int, int],
-    threshold: float,
-) -> tuple[np.ndarray, tuple[float, float, float]]:
-    mask = load_tumor_mask_zyx(
-        tumor_mask_path,
-        expected_shape_zyx=expected_shape_zyx,
-        threshold=threshold,
-    )
-    path_lower = str(tumor_mask_path).lower()
-    if path_lower.endswith(".npy"):
-        spacing_mm_zyx = (1.0, 1.0, 1.0)
-    else:
-        image = sitk.ReadImage(str(tumor_mask_path))
-        spacing_xyz = tuple(float(v) for v in image.GetSpacing())
-        spacing_mm_zyx = (spacing_xyz[2], spacing_xyz[1], spacing_xyz[0])
-    return mask, spacing_mm_zyx
-
-
-def _build_signed_distance_mm(
-    tumor_mask_zyx: np.ndarray,
-    spacing_mm_zyx: tuple[float, float, float],
-) -> np.ndarray:
-    tumor = np.asarray(tumor_mask_zyx, dtype=bool)
-    outside_mm = ndimage.distance_transform_edt(~tumor, sampling=spacing_mm_zyx)
-    inside_mm = ndimage.distance_transform_edt(tumor, sampling=spacing_mm_zyx)
-    return outside_mm - inside_mm
-
-
-def _sample_signed_distance_mm(
-    xyz_vox: tuple[int, int, int],
-    signed_dist_mm: np.ndarray,
-) -> float:
-    x, y, z = (int(v) for v in xyz_vox)
-    z = int(np.clip(z, 0, signed_dist_mm.shape[0] - 1))
-    y = int(np.clip(y, 0, signed_dist_mm.shape[1] - 1))
-    x = int(np.clip(x, 0, signed_dist_mm.shape[2] - 1))
-    return float(signed_dist_mm[z, y, x])
-
-
-def _build_neighbor_map(
-    skeleton_mask_zyx: np.ndarray,
-) -> tuple[
-    list[tuple[int, int, int]], dict[tuple[int, int, int], list[tuple[int, int, int]]]
-]:
-    coords_zyx = np.argwhere(skeleton_mask_zyx)
-    if coords_zyx.size == 0:
-        return [], {}
-    coords_xyz = [(int(x), int(y), int(z)) for z, y, x in coords_zyx]
-    coord_set = set(coords_xyz)
-    neighbors: dict[tuple[int, int, int], list[tuple[int, int, int]]] = {}
-    for x, y, z in coords_xyz:
-        node_neighbors: list[tuple[int, int, int]] = []
-        for dz, dy, dx in OFFSETS_3D:
-            neighbor = (x + int(dx), y + int(dy), z + int(dz))
-            if neighbor in coord_set:
-                node_neighbors.append(neighbor)
-        neighbors[(x, y, z)] = node_neighbors
-    return coords_xyz, neighbors
-
-
-def _point_mm(
-    xyz_vox: tuple[int, int, int], spacing_mm_zyx: tuple[float, float, float]
-) -> np.ndarray:
-    x, y, z = (float(v) for v in xyz_vox)
-    return np.asarray(
-        [
-            x * float(spacing_mm_zyx[2]),
-            y * float(spacing_mm_zyx[1]),
-            z * float(spacing_mm_zyx[0]),
-        ],
-        dtype=np.float32,
-    )
-
-
-def _compute_curvature(
-    *,
-    xyz_vox: tuple[int, int, int],
-    neighbor_xyz: list[tuple[int, int, int]],
-    spacing_mm_zyx: tuple[float, float, float],
-) -> float:
-    point_mm = _point_mm(xyz_vox, spacing_mm_zyx)
-    neighbor_vectors = [
-        _point_mm(neighbor, spacing_mm_zyx) - point_mm for neighbor in neighbor_xyz
-    ]
-    valid_vectors = [vec for vec in neighbor_vectors if np.linalg.norm(vec) > 0.0]
-    if not valid_vectors:
-        return 0.0
-    curvature_rad = 0.0
-    degree = len(valid_vectors)
-    if degree == ENDPOINT_DEGREE:
-        return 0.0
-    if degree == CHAIN_DEGREE:
-        v1 = valid_vectors[0] / np.linalg.norm(valid_vectors[0])
-        v2 = valid_vectors[1] / np.linalg.norm(valid_vectors[1])
-        curvature_rad = float(np.arccos(np.clip(np.dot(v1, v2), -1.0, 1.0)))
-    return curvature_rad
 
 
 def _default_dataset_name(config: Any) -> str:
@@ -404,7 +199,7 @@ def main() -> None:
         if tumor_path is None:
             raise FileNotFoundError(f"No tumor mask for case_id={case_id}")
 
-        tumor_mask, spacing_mm_zyx = _load_mask_with_spacing(
+        tumor_mask, spacing_mm_zyx = geometry.load_mask_with_spacing(
             tumor_path,
             expected_shape_zyx=shape_zyx,
             threshold=tumor_threshold,
@@ -430,8 +225,8 @@ def main() -> None:
             if args.slice_z is not None
             else _choose_axial_slice_z(tumor_mask)
         )
-        signed_dist_mm = _build_signed_distance_mm(tumor_mask, spacing_mm_zyx)
-        coords_xyz, neighbor_map = _build_neighbor_map(skeleton)
+        signed_dist_mm = geometry.build_signed_distance_mm(tumor_mask, spacing_mm_zyx)
+        coords_xyz, neighbor_map = geometry.build_neighbor_map(skeleton)
 
         xs: list[float] = []
         ys: list[float] = []
@@ -443,13 +238,13 @@ def main() -> None:
                 continue
             neighbors = neighbor_map[xyz]
             if args.color_by == "curvature_rad":
-                val = _compute_curvature(
+                val = geometry.compute_curvature(
                     xyz_vox=xyz,
                     neighbor_xyz=neighbors,
                     spacing_mm_zyx=spacing_mm_zyx,
                 )
             else:
-                val = _sample_signed_distance_mm(xyz, signed_dist_mm)
+                val = geometry.sample_signed_distance_mm(xyz, signed_dist_mm)
             xs.append(float(xyz[0]))
             ys.append(float(xyz[1]))
             colors.append(float(val))

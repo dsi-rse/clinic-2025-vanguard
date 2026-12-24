@@ -17,6 +17,7 @@ import torch
 from scipy import ndimage
 
 from clinical_features import get_clinical_features
+from deepsets import geometry
 from deepsets.build_cache import (
     cache_dir_for_case,
     load_case_cache,
@@ -25,7 +26,7 @@ from deepsets.build_cache import (
 )
 from deepsets.runtime import log_case_timing, stage_timer
 from deepsets.volume_align import align_zyx_4d_to_shape
-from features.tumor_size import load_tumor_mask_zyx, resolve_tumor_mask_path
+from features.tumor_size import resolve_tumor_mask_path
 from graph_extraction.constants import (
     BIFURCATION_MIN_DEGREE,
     KINETIC_SIGNAL_EPS,
@@ -55,18 +56,6 @@ def _numpy_trapz(
     return trapz_fn(y, x=x, axis=axis)
 
 
-OFFSETS_3D = np.array(
-    [
-        (dz, dy, dx)
-        for dz in (-1, 0, 1)
-        for dy in (-1, 0, 1)
-        for dx in (-1, 0, 1)
-        if not (dz == 0 and dy == 0 and dx == 0)
-    ],
-    dtype=np.int64,
-)
-ENDPOINT_DEGREE = 1
-CHAIN_DEGREE = 2
 FALLBACK_NEAREST_POINT_COUNT = 64
 _REF_PEAK_EPS = 1e-10
 DEEPSETS_INCLUSION_RULE_LOCAL_RADIUS_WITH_FALLBACK = "local_radius_with_fallback"
@@ -527,30 +516,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _load_mask_with_spacing(
-    tumor_mask_path: Path,
-    *,
-    expected_shape_zyx: tuple[int, int, int],
-    threshold: float,
-) -> tuple[np.ndarray, tuple[float, float, float]]:
-    """Load tumor mask and spacing in zyx order."""
-    mask = load_tumor_mask_zyx(
-        tumor_mask_path,
-        expected_shape_zyx=expected_shape_zyx,
-        threshold=threshold,
-    )
-    path_lower = str(tumor_mask_path).lower()
-    if path_lower.endswith(".npy"):
-        spacing_mm_zyx = (1.0, 1.0, 1.0)
-    else:
-        import SimpleITK as sitk
-
-        image = sitk.ReadImage(str(tumor_mask_path))
-        spacing_xyz = tuple(float(v) for v in image.GetSpacing())
-        spacing_mm_zyx = (spacing_xyz[2], spacing_xyz[1], spacing_xyz[0])
-    return mask, spacing_mm_zyx
-
-
 def _compute_local_radius_mm(
     tumor_mask_zyx: np.ndarray,
     spacing_mm_zyx: tuple[float, float, float],
@@ -575,92 +540,6 @@ def _compute_local_radius_mm(
     return tumor_equiv_radius_mm, local_radius_mm
 
 
-def _build_signed_distance_mm(
-    tumor_mask_zyx: np.ndarray,
-    spacing_mm_zyx: tuple[float, float, float],
-) -> np.ndarray:
-    """Return signed distance to tumor boundary in mm."""
-    tumor = np.asarray(tumor_mask_zyx, dtype=bool)
-    outside_mm = ndimage.distance_transform_edt(~tumor, sampling=spacing_mm_zyx)
-    inside_mm = ndimage.distance_transform_edt(tumor, sampling=spacing_mm_zyx)
-    return outside_mm - inside_mm
-
-
-def _sample_signed_distance_mm(
-    xyz_vox: tuple[int, int, int],
-    signed_dist_mm: np.ndarray,
-) -> float:
-    """Sample signed distance for an xyz voxel coordinate."""
-    x, y, z = (int(v) for v in xyz_vox)
-    z = int(np.clip(z, 0, signed_dist_mm.shape[0] - 1))
-    y = int(np.clip(y, 0, signed_dist_mm.shape[1] - 1))
-    x = int(np.clip(x, 0, signed_dist_mm.shape[2] - 1))
-    return float(signed_dist_mm[z, y, x])
-
-
-def _build_neighbor_map(
-    skeleton_mask_zyx: np.ndarray,
-) -> tuple[
-    list[tuple[int, int, int]], dict[tuple[int, int, int], list[tuple[int, int, int]]]
-]:
-    """Return skeleton voxel coordinates and their 26-neighborhood adjacency."""
-    coords_zyx = np.argwhere(skeleton_mask_zyx)
-    if coords_zyx.size == 0:
-        return [], {}
-    coords_xyz = [(int(x), int(y), int(z)) for z, y, x in coords_zyx]
-    coord_set = set(coords_xyz)
-    neighbors: dict[tuple[int, int, int], list[tuple[int, int, int]]] = {}
-    for x, y, z in coords_xyz:
-        node_neighbors: list[tuple[int, int, int]] = []
-        for dz, dy, dx in OFFSETS_3D:
-            neighbor = (x + int(dx), y + int(dy), z + int(dz))
-            if neighbor in coord_set:
-                node_neighbors.append(neighbor)
-        neighbors[(x, y, z)] = node_neighbors
-    return coords_xyz, neighbors
-
-
-def _point_mm(
-    xyz_vox: tuple[int, int, int], spacing_mm_zyx: tuple[float, float, float]
-) -> np.ndarray:
-    """Convert xyz voxel coordinates into xyz millimeter coordinates."""
-    x, y, z = (float(v) for v in xyz_vox)
-    return np.asarray(
-        [
-            x * float(spacing_mm_zyx[2]),
-            y * float(spacing_mm_zyx[1]),
-            z * float(spacing_mm_zyx[0]),
-        ],
-        dtype=np.float32,
-    )
-
-
-def _compute_curvature(
-    *,
-    xyz_vox: tuple[int, int, int],
-    neighbor_xyz: list[tuple[int, int, int]],
-    spacing_mm_zyx: tuple[float, float, float],
-) -> float:
-    """Return a simple pointwise curvature proxy from neighboring skeleton voxels."""
-    point_mm = _point_mm(xyz_vox, spacing_mm_zyx)
-    neighbor_vectors = [
-        _point_mm(neighbor, spacing_mm_zyx) - point_mm for neighbor in neighbor_xyz
-    ]
-    valid_vectors = [vec for vec in neighbor_vectors if np.linalg.norm(vec) > 0.0]
-    if not valid_vectors:
-        return 0.0
-
-    curvature_rad = 0.0
-    degree = len(valid_vectors)
-    if degree == ENDPOINT_DEGREE:
-        return 0.0
-    elif degree == CHAIN_DEGREE:
-        v1 = valid_vectors[0] / np.linalg.norm(valid_vectors[0])
-        v2 = valid_vectors[1] / np.linalg.norm(valid_vectors[1])
-        curvature_rad = float(np.arccos(np.clip(np.dot(v1, v2), -1.0, 1.0)))
-    return curvature_rad
-
-
 def _build_case_set(
     *,
     case_id: str,
@@ -681,11 +560,11 @@ def _build_case_set(
 ) -> dict[str, Any] | None:
     """Build one tumor-local point set for Deep Sets."""
     feature_names = deepsets_point_feature_names(point_feature_set)
-    coords_xyz, neighbor_map = _build_neighbor_map(skeleton_mask_zyx)
+    coords_xyz, neighbor_map = geometry.build_neighbor_map(skeleton_mask_zyx)
     if not coords_xyz:
         return None
 
-    signed_dist_mm = _build_signed_distance_mm(tumor_mask_zyx, spacing_mm_zyx)
+    signed_dist_mm = geometry.build_signed_distance_mm(tumor_mask_zyx, spacing_mm_zyx)
     tumor_coords_zyx = np.argwhere(tumor_mask_zyx)
     if tumor_coords_zyx.size == 0:
         return None
@@ -724,10 +603,10 @@ def _build_case_set(
         )
 
     def _one_row(xyz_vox: tuple[int, int, int], coord_index: int) -> list[float]:
-        signed_distance_mm = _sample_signed_distance_mm(xyz_vox, signed_dist_mm)
+        signed_distance_mm = geometry.sample_signed_distance_mm(xyz_vox, signed_dist_mm)
         neighbors = neighbor_map[xyz_vox]
         deg = len(neighbors)
-        curvature_rad = _compute_curvature(
+        curvature_rad = geometry.compute_curvature(
             xyz_vox=xyz_vox,
             neighbor_xyz=neighbors,
             spacing_mm_zyx=spacing_mm_zyx,
@@ -735,7 +614,7 @@ def _build_case_set(
         if point_feature_set == DEEPSETS_FEATURE_BASELINE:
             return [float(curvature_rad)]
 
-        pmm = _point_mm(xyz_vox, spacing_mm_zyx)
+        pmm = geometry.point_mm(xyz_vox, spacing_mm_zyx)
         off = pmm - centroid_xyz_mm
         s0, s1, s2, s3 = _outside_shell_one_hot_four(signed_distance_mm)
         sup_r = 0.0
@@ -754,8 +633,8 @@ def _build_case_set(
             s2,
             s3,
             float(deg),
-            1.0 if deg == ENDPOINT_DEGREE else 0.0,
-            1.0 if deg == CHAIN_DEGREE else 0.0,
+            1.0 if deg == geometry.ENDPOINT_DEGREE else 0.0,
+            1.0 if deg == geometry.CHAIN_DEGREE else 0.0,
             1.0 if deg >= BIFURCATION_MIN_DEGREE else 0.0,
             float(off[0]),
             float(off[1]),
@@ -768,8 +647,8 @@ def _build_case_set(
             float(abs(signed_distance_mm)),
             1.0 if signed_distance_mm < 0.0 else 0.0,
             float(deg),
-            1.0 if deg == ENDPOINT_DEGREE else 0.0,
-            1.0 if deg == CHAIN_DEGREE else 0.0,
+            1.0 if deg == geometry.ENDPOINT_DEGREE else 0.0,
+            1.0 if deg == geometry.CHAIN_DEGREE else 0.0,
             1.0 if deg >= BIFURCATION_MIN_DEGREE else 0.0,
             float(off[0]),
             float(off[1]),
@@ -801,7 +680,7 @@ def _build_case_set(
     candidate_rows: list[tuple[float, list[float]]] = []
     feature_rows: list[list[float]] = []
     for coord_index, xyz_vox in enumerate(coords_xyz):
-        signed_distance_mm = _sample_signed_distance_mm(xyz_vox, signed_dist_mm)
+        signed_distance_mm = geometry.sample_signed_distance_mm(xyz_vox, signed_dist_mm)
         row = _one_row(xyz_vox, coord_index)
         if len(row) != len(feature_names):
             raise RuntimeError(
@@ -1267,7 +1146,7 @@ def main() -> None:
                                 fallback_case_sets,
                             )
                         continue
-                    tumor_mask_zyx, spacing_mm_zyx = _load_mask_with_spacing(
+                    tumor_mask_zyx, spacing_mm_zyx = geometry.load_mask_with_spacing(
                         tumor_mask_path,
                         expected_shape_zyx=tuple(int(v) for v in skeleton_mask.shape),
                         threshold=tumor_threshold,
